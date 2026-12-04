@@ -20,11 +20,11 @@ const providers = {};
 const loginProbes = new WeakMap();
 
 async function probeLogin(driverToCheck) {
-  if (!driverToCheck.hasLivePage()) return null;
+  if (!driverToCheck.hasLivePage()) return "unknown";
   const page = driverToCheck.page;
   let pending = loginProbes.get(page);
   if (!pending) {
-    pending = Promise.resolve().then(() => driverToCheck.isLoggedIn({ start: false })).then(value => !!value, () => null);
+    pending = Promise.resolve().then(() => driverToCheck.probeLoginState({ start: false })).catch(() => "unknown");
     loginProbes.set(page, pending);
     pending.then(() => { if (loginProbes.get(page) === pending) loginProbes.delete(page); });
   }
@@ -187,14 +187,14 @@ function registerIpc() {
       return true;
     });
     const states = await Promise.all(candidates.map(probeLogin));
-    const loggedIn = states.some(state => state === true);
+    const loggedIn = states.includes("ready");
     return {
       ok: true,
       driver_ready: candidates.length > 0,
       browser_connected: !!(current.browser && current.browser.isConnected()),
       initializing: current.isInitializing(),
       logged_in: loggedIn,
-      login_unknown: !loggedIn && candidates.length > 0,
+      login_unknown: !loggedIn && states.some(state => state !== "login_required"),
       login_check_timeout: !loggedIn && states.some(state => state === null),
       last_error: current.lastInitError,
       login_url: current.cfg.login_url,

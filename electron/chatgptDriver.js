@@ -221,11 +221,10 @@ class ChatGPTDriver {
   list(key) {
     const block = this.cfg[key] || {};
     const configured = Array.isArray(block.selectors) ? block.selectors : [];
-    if (key !== "composer" || !this.isolatedWorkersUseNewPages) return configured;
+    if (key !== "composer") return configured;
 
-    // Server workers are unattended: never fall back to an arbitrary editor
-    // elsewhere on the page. Keep specific user/legacy selectors, and add
-    // scoped fallbacks for the current ChatGPT and Gemini composers.
+    // Keep user and legacy selectors that identify a specific composer.
+    // An arbitrary editor elsewhere on the page is never a safe fallback.
     const normalize = selector => String(selector || "").replace(/[\s'"]/g, "").toLowerCase();
     const broad = value => /^(?:textarea|(?:div|\*)?\[contenteditable(?:=true)?\](?:\[role=textbox\])?)$/.test(value);
     const safe = configured.filter(selector => typeof selector === "string" && selector.trim() && !broad(normalize(selector)));
@@ -701,23 +700,24 @@ class ChatGPTDriver {
   }
 
   async readComposerDraft() {
-    return this.evaluate((selectors, isolated) => {
+    return this.evaluate((selectors) => {
       const normalize = value => String(value || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
       const visible = el => {
         const r = el.getBoundingClientRect(), style = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && style.display !== "none" && style.visibility !== "hidden" && (!isolated || (Number(style.opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]')));
+        return r.width > 0 && r.height > 0 && style.display !== "none" && style.visibility !== "hidden"
+          && Number(style.opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]');
       };
       for (const [selectorIndex, selector] of selectors.entries()) {
         for (const el of document.querySelectorAll(selector)) {
           if (!visible(el)) continue;
-          const mode = typeof el.value === "string" ? "value" : typeof el.innerText === "string" && (isolated || el.innerText) ? "innerText" : "textContent";
+          const mode = typeof el.value === "string" ? "value" : typeof el.innerText === "string" ? "innerText" : "textContent";
           const value = mode === "value" ? el.value : mode === "innerText" ? el.innerText : el.textContent;
           const text = normalize(value);
           return { found: true, text, selectorIndex, mode, tag: el.tagName, rawLength: normalize(el.textContent).length };
         }
       }
       return { found: false, text: "" };
-    }, ["input-area-v2 .ql-editor[contenteditable='true'][role='textbox']", ...this.list("composer")], Boolean(this.isolatedWorkersUseNewPages));
+    }, [...this.list("composer"), "textarea#pending-home-input"]);
   }
 
   async assertPrimaryComposerClear({ requireComposer = false, jobId = null, phase = "unspecified" } = {}) {
@@ -1209,7 +1209,7 @@ class ChatGPTDriver {
             const item = locator.nth(index);
             if (!visibleOnly) return { sel, index };
             if (!(await item.isVisible())) continue;
-            if (this.isolatedWorkersUseNewPages && !(await item.evaluate(el => {
+            if (!(await item.evaluate(el => {
               const style = getComputedStyle(el), rect = el.getBoundingClientRect();
               return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]');
             }))) continue;
@@ -1344,10 +1344,10 @@ class ChatGPTDriver {
     const deadline = Date.now() + 4000;
     let actualLength = 0;
     while (Date.now() < deadline) {
-      const actual = await this.evaluate((sel, matchIndex, isolated) => {
+      const actual = await this.evaluate((sel, matchIndex) => {
         const el = document.querySelectorAll(sel)[matchIndex];
-        return el ? { found: true, text: typeof el.value === "string" ? el.value : (isolated && typeof el.innerText === "string" ? el.innerText : el.innerText || el.textContent || "") } : { found: false, text: "" };
-      }, selector, index, Boolean(this.isolatedWorkersUseNewPages));
+        return el ? { found: true, text: typeof el.value === "string" ? el.value : (el.innerText ?? el.textContent ?? "") } : { found: false, text: "" };
+      }, selector, index);
       actualLength = normalize(actual.text).length;
       if (actual.found && normalize(actual.text) === expected) return;
       await this.taskSleep(150);
@@ -1587,12 +1587,12 @@ class ChatGPTDriver {
   }
 
   async composerInteractionState() {
-    return this.evaluate((composerSelectors, isolated) => {
+    return this.evaluate((composerSelectors) => {
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && (!isolated || !el.closest('[hidden],[aria-hidden="true"]'));
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && !el.closest('[hidden],[aria-hidden="true"]');
       };
       for (const selector of composerSelectors) {
         for (const el of document.querySelectorAll(selector)) {
@@ -1619,11 +1619,10 @@ class ChatGPTDriver {
         writable: false,
         centered: false,
       };
-    }, this.list("composer"), Boolean(this.isolatedWorkersUseNewPages)).catch(() => ({ documentReady: false, hasComposer: false, writable: false, centered: false }));
+    }, this.list("composer")).catch(() => ({ documentReady: false, hasComposer: false, writable: false, centered: false }));
   }
 
   async activatePendingHomeComposer() {
-    if (!this.isolatedWorkersUseNewPages) return false;
     const page = await this.ensurePage();
     const { hostname, pathname } = new URL(this.pageUrl());
     if (hostname !== "chatgpt.com" || pathname !== "/") return false;
@@ -1662,7 +1661,7 @@ class ChatGPTDriver {
       const state = await this.composerInteractionState();
       const finished = await this.isGenerationFinished();
       lastState = { ...state, finished };
-      if (this.isolatedWorkersUseNewPages && state.documentReady && !state.hasComposer && finished && Date.now() >= nextActivationAt) {
+      if (state.documentReady && !state.hasComposer && finished && Date.now() >= nextActivationAt) {
         nextActivationAt = Date.now() + 2000;
         pendingActivated = await this.activatePendingHomeComposer() || pendingActivated;
       }
@@ -1758,7 +1757,7 @@ class ChatGPTDriver {
   }
 
   async composerAttachmentState() {
-    return this.evaluate((composerSelectors, isolated) => {
+    return this.evaluate((composerSelectors) => {
       const visible = (el) => {
         if (!el) return false;
         const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
@@ -1766,7 +1765,7 @@ class ChatGPTDriver {
       };
       let composer = null;
       for (const selector of composerSelectors) {
-        try { composer = Array.from(document.querySelectorAll(selector)).find(el => visible(el) && (!isolated || (Number(getComputedStyle(el).opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]')))) || null; } catch (_) {}
+        try { composer = Array.from(document.querySelectorAll(selector)).find(el => visible(el) && Number(getComputedStyle(el).opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]')) || null; } catch (_) {}
         if (composer) break;
       }
       let root = composer
@@ -1783,6 +1782,9 @@ class ChatGPTDriver {
       if (!root || !attachmentRegion) {
         return { count: 0, ready: 0, busy: false, spinnerCount: 0, rawImages: 0, roots: 0, composerFound: !!root, attachmentRegionFound: false, signature: '' };
       }
+      const cardSelector = 'div[class*="composer-attachment-surface"]';
+      const cards = Array.from(attachmentRegion.querySelectorAll(cardSelector)).filter(visible)
+        .filter(card => !card.parentElement?.closest(cardSelector));
       const rawImages = Array.from(attachmentRegion.querySelectorAll('img')).filter(visible);
       const images = rawImages.filter((img) => {
         // Composer previews may be large data:image/base64 strings. Searching
@@ -1795,12 +1797,12 @@ class ChatGPTDriver {
             if (/(?:^|\/)(?:avatars?|icons?)(?:\/|\.)/i.test(pathname)) return false;
           } catch (_) {}
         }
-        if (img.complete && img.naturalWidth > 0 && (img.naturalWidth < 32 || img.naturalHeight < 32)) return false;
+        // Keep the size filter for loose icons, but allow a small decoded
+        // preview in a known attachment card.
+        if (img.complete && img.naturalWidth > 0 && (img.naturalWidth < 32 || img.naturalHeight < 32)
+          && !cards.some(card => card.contains(img))) return false;
         return true;
       });
-      const cardSelector = 'div[class*="composer-attachment-surface"]';
-      const cards = Array.from(attachmentRegion.querySelectorAll(cardSelector)).filter(visible)
-        .filter(card => !card.parentElement?.closest(cardSelector));
       const busyIndicators = new Set();
       for (const card of new Set([...cards, ...images.map(img => img.closest(cardSelector) || img.parentElement)])) {
         if (!card) continue;
@@ -1853,7 +1855,7 @@ class ChatGPTDriver {
         signature,
         uploadError,
       };
-    }, this.list('composer'), Boolean(this.isolatedWorkersUseNewPages));
+    }, this.list('composer'));
   }
 
   async waitUploadSettled(expectedCount, timeoutSec = 120) {
@@ -2022,20 +2024,20 @@ class ChatGPTDriver {
 
   async capturePromptSubmissionState(prompt, previousUserKey = null) {
     const expected = String(prompt || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
-    return this.evaluate((composerSelectors, expectedText, isolated, previousKey) => {
+    return this.evaluate((composerSelectors, expectedText, previousKey) => {
       const normalize = (value) => String(value || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && (!isolated || !el.closest('[hidden],[aria-hidden="true"]'));
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && !el.closest('[hidden],[aria-hidden="true"]');
       };
       let composerText = "";
       let composerFound = false;
       for (const selector of composerSelectors) {
         for (const el of document.querySelectorAll(selector)) {
           if (isVisible(el)) {
-            composerText = normalize(typeof el.value === "string" ? el.value : (isolated && typeof el.innerText === "string" ? el.innerText : el.innerText || el.textContent || ""));
+            composerText = normalize(typeof el.value === "string" ? el.value : (el.innerText ?? el.textContent ?? ""));
             composerFound = true;
             break;
           }
@@ -2076,7 +2078,7 @@ class ChatGPTDriver {
         lastUserKey,
         lastUserMatches,
       };
-    }, this.list("composer"), expected, Boolean(this.isolatedWorkersUseNewPages), previousUserKey).catch(() => {
+    }, this.list("composer"), expected, previousUserKey).catch(() => {
       this.assertTaskActive();
       return { composerFound: false, composerText: "", composerMatchesExpected: false, userCount: 0, lastUserKey: "", lastUserMatches: false };
     });

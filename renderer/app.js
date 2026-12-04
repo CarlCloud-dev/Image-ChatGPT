@@ -1101,7 +1101,7 @@ function renderTable() {
     var actionsHtml = g.map(function (j, k) {
       var imgs = j.image_paths || [];
       var part = isGroup ? (j.queue_part || k + 1) : '';
-      var copy = '<button class="small" onclick="copyJobPrompt(\'' + j.job_id + '\')">复制提示词' + part + '</button>';
+      var copy = '<button class="small" onclick="copyJobPrompt(\'' + j.job_id + '\')">复制' + part + '</button>';
       var dl = imgs.length ?
         '<a class="save-btn" href="' + imgPath(imgs[0]) + '" download target="_blank">保存' + part + '</a>' : '';
       var retry = (j.status === 'failed') ?
@@ -1226,16 +1226,31 @@ window.copyJobPrompt = function (jobId) {
   var job = jobs.find(function (j) { return j.job_id === jobId; });
   if (!job) { toast('任务不存在'); return; }
   var prompt = jobDisplayPrompt(job);
+  var references = Array.isArray(job.input_images) ? job.input_images.filter(function (path) { return typeof path === 'string' && path.trim(); }) : [];
+  if (references.length) {
+    inputImages.forEach(function (item) {
+      if (item.preview && item.preview.indexOf('blob:') === 0) URL.revokeObjectURL(item.preview);
+    });
+    inputImages = references.map(function (path) {
+      return { id: imageId(), path: path, name: path.split(/[\\/]/).pop() || 'image', preview: imgPath(path) };
+    });
+    selectedImageId = inputImages[0].id;
+    setGenMode('image');
+    renderImageRefs();
+  } else {
+    setGenMode('single');
+  }
   $('batchText').value = prompt;
   $('batchText').focus();
+  var message = references.length ? '已填入提示词和 ' + references.length + ' 张参考图' : '已填入提示词';
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(prompt).then(function () {
-      toast('已复制并填入提示词');
+      toast(references.length ? '已复制提示词并恢复 ' + references.length + ' 张参考图' : '已复制并填入提示词');
     }).catch(function () {
-      toast('已填入提示词');
+      toast(message);
     });
   } else {
-    toast('已填入提示词');
+    toast(message);
   }
 };
 

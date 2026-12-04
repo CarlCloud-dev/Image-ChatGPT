@@ -6,9 +6,10 @@ const { chromium } = require('playwright-core');
 const modulePath = process.env.GEMINI_INPUT_STATE_MODULE || '../../electron/geminiInputState';
 const { inspectGeminiInput } = require(modulePath);
 const cdp = process.env.GEMINI_TEST_CDP;
+const executablePath = process.env.GEMINI_TEST_EXECUTABLE;
 
-test('Gemini attachment readiness distinguishes loaded previews, uploads and errors', {skip:!cdp}, async () => {
-  const browser = await chromium.connectOverCDP(cdp);
+test('Gemini attachment readiness distinguishes loaded previews, uploads and errors', {skip:!cdp && !executablePath}, async () => {
+  const browser = cdp ? await chromium.connectOverCDP(cdp) : await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext();
   try {
     const page = await context.newPage();
