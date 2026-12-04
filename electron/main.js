@@ -67,7 +67,7 @@ async function createWindow() {
     height: windowHeight,
     minWidth: 1040,
     minHeight: 680,
-    title: "Image-ChatGPT",
+    title: "image-web",
     icon: p.iconIco,
     frame: false,
     autoHideMenuBar: true,
@@ -142,7 +142,7 @@ async function toggleBrowserWindow({ notify = true } = {}) {
 
 function createTray() {
   tray = new Tray(p.iconIco);
-  tray.setToolTip("Image-ChatGPT");
+  tray.setToolTip("image-web");
   setTrayMenu(false);
   tray.on("click", showWindow);
   tray.on("right-click", () => {

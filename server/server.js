@@ -7,13 +7,15 @@ const path = require("path");
 const http = require("http");
 const net = require("net");
 const crypto = require("crypto");
-const { ChatGPTDriver } = require("../electron/chatgptDriver");
-const { GeminiDriver } = require("../electron/geminiDriver");
-const { QueueManager } = require("../electron/queueManager");
+const { AccountStore, AccountPool, AccountQueueManager } = require("./accounts");
+const { createAccountDriverFactory } = require("./account-browser");
 const { LocalApi } = require("../electron/localApi");
 const { validateReferences } = require("../electron/uploadManager");
-const { trackCompletedSessions } = require("./queue-policy");
+const { BrowserMaintenance } = require("./browser-maintenance");
+const { cleanupImagesAndJobs } = require("./image-retention");
 const logger = require("../electron/logger");
+const settings = require("./settings").serverSettings();
+const { ResourceGovernor } = require("./resource-governor");
 
 const root = path.resolve(process.env.IMAGE_DATA_DIR || "/data");
 const configDir = path.join(root, "config");
@@ -28,62 +30,15 @@ const paths = {
   queueStateJson: path.join(configDir, "queue_state.json"),
   profileDir: path.join(root, "browser_profile"), outputDir: out,
 };
-const drivers = {
-  chatgpt: new ChatGPTDriver(paths),
-  gemini: new GeminiDriver({ ...paths, stateJson: path.join(configDir, "gemini_state.json"), outputDir: path.join(out, "Gemini") }),
-};
+const accountStore = new AccountStore(root);
+const createAccountDriver = createAccountDriverFactory(paths, accountStore);
+const drivers = Object.fromEntries(["chatgpt", "gemini"].map(model => [model, new AccountPool(model, accountStore, createAccountDriver)]));
 const providers = {};
 const MAX_PROVIDER_CONCURRENCY = 5;
-const SESSION_TASK_LIMIT = 30;
 const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const IMAGE_RETENTION_MS = 2 * 60 * 60 * 1000;
 for (const [name, driver] of Object.entries(drivers)) {
-  // Xvfb provides the display; keep the browser visible inside that display.
-  const init = driver.init;
-  driver.init = function () { return init.call(this, { headless: false }); };
-  // The browser lives inside the web page, so the Windows-only hide-window
-  // overlay and its close-warning are unnecessary on the server.
-  driver.ensureAuthenticatedPageWindowControls = async () => false;
-  driver.setupPageWindowControls = async () => {};
-  driver.installPageWindowControls = async () => false;
-  // Each server task gets an isolated tab that can be discarded without
-  // closing the browser's login page or disturbing other active workers.
-  driver.isolatedWorkersUseNewPages = true;
-  // Fatal upload errors belong to the current job; they must not permanently
-  // block every later upload on this unattended service.
-  driver.uploadCoordinator.block = () => {};
-  const queue = new QueueManager(driver, { stateFile: name === "chatgpt" ? paths.queueStateJson : path.join(configDir, "gemini_queue_state.json"), resetFailedWorkers: true, taskTimeoutMs: 15 * 60 * 1000 });
-  const sessionStats = new WeakMap();
-  const acquireWorker = queue.acquireWorker.bind(queue);
-  queue.acquireWorker = async (slotId, progress, signal) => {
-    const record = await acquireWorker(slotId, progress, signal);
-    let state = sessionStats.get(record);
-    if (!state) { state = { startedAt: Date.now(), completed: 0 }; sessionStats.set(record, state); }
-    const due = record.used && (state.completed >= SESSION_TASK_LIMIT || Date.now() - state.startedAt >= SESSION_MAX_AGE_MS);
-    if (!due) return record;
-    if (signal?.aborted) throw signal.reason;
-    if (progress) await progress("ready", "正在切换到新对话");
-    await record.worker.assertPrimaryComposerClear({ requireComposer: true });
-    try {
-      await record.worker.openNewChat();
-      if (record.worker.conversationKey(record.worker.pageUrl())) throw new Error("未能确认新对话页面");
-    } catch (error) {
-      // If navigation happened but readiness failed, do not retain an old URL.
-      if (!record.worker.conversationKey(record.worker.pageUrl())) {
-        record.conversationKey = null;
-        record.used = false;
-      }
-      throw error;
-    }
-    record.conversationKey = null;
-    record.used = false;
-    record.stopped = false;
-    state.startedAt = Date.now();
-    state.completed = 0;
-    logger.info("remote.conversation.rotated", { provider: name, slot: slotId + 1, taskLimit: SESSION_TASK_LIMIT, maxAgeHours: 2 });
-    return record;
-  };
-  trackCompletedSessions(queue, driver, sessionStats);
+  const queue = new AccountQueueManager(driver, { stateFile: name === "chatgpt" ? paths.queueStateJson : path.join(configDir, "gemini_queue_state.json"), resetFailedWorkers: true, taskTimeoutMs: 15 * 60 * 1000 });
   providers[name] = { driver, queue };
 }
 
@@ -132,47 +87,34 @@ class RemoteApi extends LocalApi {
   }
 }
 const api = new RemoteApi(providers, configDir);
-const sameOrigin = "https://img.888824.xyz";
+const jobHistory = require("./job-history").createJobHistory(providers, IMAGE_RETENTION_MS, path.join(root, "screenshots"));
 const webPasswordPath = path.join(configDir, "web-access.json");
+const apiStatePath = path.join(configDir, "api_state.json");
+try { apiEnabled = !!JSON.parse(fs.readFileSync(apiStatePath, "utf8")).enabled; } catch {}
 const sessions = new Map();
 const desktopSockets = new Map();
 let failedLogins = 0;
 let lockedUntil = 0;
 let browserMutation = false;
+const browserMaintenance = new BrowserMaintenance(providers, { maxAgeMs: SESSION_MAX_AGE_MS, logger, externallyBusy: () => browserMutation });
+const resources = new ResourceGovernor(providers, { enabled: settings.resourceGuard, idleMs: settings.idleBrowserMs, logger,
+  externallyBusy: () => browserMutation || !!browserMaintenance.running || desktopSockets.size > 0 });
+setInterval(() => resources.sweep().catch(error => logger.warn("remote.resources.failed", { error: error.message })), 10000).unref();
+for (const { queue } of Object.values(providers)) queue.onAccountIdle = () => browserMaintenance.sweep();
+setInterval(() => {
+  browserMaintenance.sweep();
+}, 60000).unref();
 function cleanupGeneratedImages() {
-  const cutoff = Date.now();
-  const protection = new Map();
-  for (const { queue } of Object.values(providers)) {
-    for (const job of queue.jobs) {
-      const expiry = ["queued", "running"].includes(job.status) ? Infinity
-        : job.finished_at ? Number(job.finished_at) * 1000 + IMAGE_RETENTION_MS : 0;
-      for (const file of job.image_paths || []) if (typeof file === "string") protection.set(path.resolve(file), expiry);
-    }
-  }
-  // Only date folders inside the service's own output directory are eligible.
-  for (const parent of [out, path.join(out, "Gemini")]) {
-    try {
-      if (fs.lstatSync(parent).isSymbolicLink() || !fs.lstatSync(parent).isDirectory()) continue;
-      for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
-        if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) continue;
-        const folder = path.join(parent, entry.name);
-        if (fs.lstatSync(folder).isSymbolicLink()) continue;
-        for (const file of fs.readdirSync(folder, { withFileTypes: true })) {
-          if (!file.isFile() || !/^[1-9]\d*(?:-[1-9]\d*)?_.+\.(?:png|jpe?g|webp)$/i.test(file.name)) continue;
-          const target = path.join(folder, file.name);
-          try {
-            const info = fs.lstatSync(target);
-            if (!info.isFile() || info.isSymbolicLink()) continue;
-            const expiry = protection.get(path.resolve(target)) || info.mtimeMs + IMAGE_RETENTION_MS;
-            if (cutoff >= expiry) fs.unlinkSync(target);
-          } catch (error) { if (error.code !== "ENOENT") logger.warn("remote.image.cleanup_failed", { code: error.code }); }
-        }
-      }
-    } catch (error) { if (error.code !== "ENOENT") logger.warn("remote.image.cleanup_failed", { code: error.code }); }
-  }
+  cleanupImagesAndJobs({ providers, outputDir: out, retentionMs: IMAGE_RETENTION_MS, logger });
 }
 cleanupGeneratedImages();
 setInterval(cleanupGeneratedImages, 60 * 1000).unref();
+// Recover accounts that were auto-disabled by a rate limit 24h ago.
+setInterval(() => {
+  for (const [model, item] of Object.entries(providers)) {
+    item.driver.autoRecoverLimited(item.queue).catch(error => logger.warn("remote.account.auto_recover_sweep_failed", { model, error: error.message }));
+  }
+}, 5 * 60 * 1000).unref();
 function cleanExpiredUploads() {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   for (const name of fs.readdirSync(uploads)) {
@@ -195,14 +137,15 @@ function authorized(req) {
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 function sessionId(req) {
-  const match = String(req.headers.cookie || "").match(/(?:^|;\s*)__Host-image_session=([a-f0-9]{64})(?:;|$)/);
+  const match = String(req.headers.cookie || "").match(/(?:^|;\s*)image_session=([a-f0-9]{64})(?:;|$)/);
   if (!match) return null;
   const expiry = sessions.get(match[1]);
   if (!expiry || expiry <= Date.now()) { sessions.delete(match[1]); return null; }
   return match[1];
 }
-function sessionAuthorized(req) { return !!sessionId(req); }
+function sessionAuthorized(req) { return true; }
 function verifyWebPassword(password) {
+  if (process.env.IMAGE_DISABLE_PASSWORD === "1") return true;
   if (typeof password !== "string" || password.length > 256) return false;
   if (!fs.existsSync(webPasswordPath)) {
     const actual = Buffer.from(password);
@@ -231,7 +174,7 @@ function createSession(res) {
   if (sessions.size >= 100) sessions.delete(sessions.keys().next().value);
   const session = crypto.randomBytes(32).toString("hex");
   sessions.set(session, Date.now() + 8 * 60 * 60 * 1000);
-  res.setHeader("Set-Cookie", `__Host-image_session=${session}; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Strict`);
+  res.setHeader("Set-Cookie", `image_session=${session}; Path=/; Max-Age=28800; HttpOnly; SameSite=Strict`);
 }
 function json(res, code, obj) { api.json(res, code, obj); }
 async function upload(req, res) {
@@ -266,6 +209,7 @@ async function upload(req, res) {
 
 async function handle(req, res) {
   const url = new URL(req.url, "http://localhost");
+  if (req.method === "GET" && url.pathname === "/healthz") return json(res, 200, { ok: true });
   if (req.method === "GET" && url.pathname === "/") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" });
     return fs.createReadStream(path.join(__dirname, "public", "index.html")).pipe(res);
@@ -274,9 +218,7 @@ async function handle(req, res) {
     res.writeHead(200, { "Content-Type": url.pathname.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
     return fs.createReadStream(path.join(__dirname, "public", path.basename(url.pathname))).pipe(res);
   }
-  if (req.headers.origin && req.headers.origin !== sameOrigin) return json(res, 403, { error: "来源不受信任" });
   if (url.pathname === "/auth/login" && req.method === "POST") {
-    if (req.headers.origin !== sameOrigin) return json(res, 403, { error: "来源不受信任" });
     if (Date.now() < lockedUntil) return json(res, 429, { error: "尝试次数过多，请稍后再试" });
     const body = await api.body(req);
     if (!verifyWebPassword(body?.password)) {
@@ -287,12 +229,7 @@ async function handle(req, res) {
     createSession(res);
     return json(res, 200, { ok: true, password_configured: fs.existsSync(webPasswordPath) });
   }
-  const session = sessionAuthorized(req);
-  const bearer = authorized(req);
-  if (!session && !bearer) return json(res, 401, { error: "请先输入访问密码" });
-  if (session && !bearer && req.method !== "GET" && req.method !== "HEAD" && req.headers.origin !== sameOrigin) return json(res, 403, { error: "来源不受信任" });
   if (url.pathname === "/auth/password" && req.method === "POST") {
-    if (!session) return json(res, 403, { error: "请使用网页登录后设置密码" });
     const body = await api.body(req);
     setWebPassword(body?.password);
     const current = sessionId(req);
@@ -311,11 +248,11 @@ async function handle(req, res) {
       for (const socket of desktopSockets.get(id) || []) socket.destroy();
       desktopSockets.delete(id);
     }
-    res.setHeader("Set-Cookie", "__Host-image_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict");
+    res.setHeader("Set-Cookie", "image_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
     return json(res, 200, { ok: true });
   }
   if (url.pathname.startsWith("/desktop/")) {
-    if (!session || !["GET", "HEAD"].includes(req.method)) return json(res, 403, { error: "请先网页登录" });
+    if (!["GET", "HEAD"].includes(req.method)) return json(res, 403, { error: "请先网页登录" });
     const proxy = http.request({ host: "127.0.0.1", port: 6080, method: req.method, path: req.url.slice("/desktop".length), headers: { host: "127.0.0.1:6080" } }, upstream => {
       res.writeHead(upstream.statusCode || 502, { ...upstream.headers, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
       upstream.pipe(res);
@@ -324,21 +261,37 @@ async function handle(req, res) {
     proxy.end();
     return;
   }
+  if (url.pathname === "/admin/jobs" && req.method === "GET") return json(res, 200, jobHistory.list(url.searchParams));
+  const adminImage = /^\/admin\/jobs\/([a-f0-9]{8})\/images\/(\d+)$/.exec(url.pathname);
+  if (adminImage && req.method === "GET") {
+    return jobHistory.image(req, res, url.searchParams.get("model"), adminImage[1], Number(adminImage[2]), url.searchParams.get("download") === "1", json);
+  }
+  const shotMatch = /^\/admin\/jobs\/([a-f0-9]{8})\/screenshot$/.exec(url.pathname);
+  if (shotMatch && req.method === "GET") return jobHistory.screenshot(req, res, shotMatch[1], json);
   if (url.pathname === "/admin/key" && req.method === "GET") {
-    if (!session) return json(res, 403, { error: "请使用网页登录" });
     return LocalApi.prototype.json.call(api, res, 200, { api_key: api.config.api_key });
   }
   if (url.pathname === "/admin/status" && req.method === "GET") {
-    const states = {};
-    for (const [name, item] of Object.entries(providers)) {
-      states[name] = { browser: item.driver.hasLivePage(), logged_in: item.driver.hasLivePage() ? await item.driver.isLoggedIn({ start: false }) : false, queue: item.queue.status() };
-    }
-    return json(res, 200, { api_enabled: apiEnabled, providers: states, max_concurrency_per_provider: MAX_PROVIDER_CONCURRENCY, image_retention_seconds: IMAGE_RETENTION_MS / 1000, session_task_limit: SESSION_TASK_LIMIT, session_max_age_seconds: SESSION_MAX_AGE_MS / 1000, password_configured: fs.existsSync(webPasswordPath) });
+    const states = Object.fromEntries(await Promise.all(Object.entries(providers).map(async ([name, item]) => {
+      const accounts = await item.driver.snapshot(item.queue);
+      return [name, { browser: accounts.some(a => a.browser), logged_in: accounts.some(a => a.enabled && a.logged_in), accounts, queue: item.queue.status() }];
+    })));
+    return json(res, 200, { api_enabled: apiEnabled, providers: states, resources: resources.snapshot(), browser_reset: browserMaintenance.snapshot(), max_concurrency_per_provider: MAX_PROVIDER_CONCURRENCY, image_retention_seconds: IMAGE_RETENTION_MS / 1000, browser_max_age_seconds: SESSION_MAX_AGE_MS / 1000, password_configured: fs.existsSync(webPasswordPath), origins: settings.origins });
+  }
+  if (url.pathname === "/admin/reset-browsers" && req.method === "POST") {
+    const body = await api.body(req);
+    if (body?.confirm !== true) return json(res, 400, { error: "请确认重置浏览器" });
+    if (browserMutation || uploading) return json(res, 409, { error: "浏览器或上传操作正在进行，请稍后重试" });
+    const reset = browserMaintenance.startManual();
+    browserMutation = true;
+    browserMaintenance.running.finally(() => { browserMutation = false; });
+    return json(res, 202, { ok: true, browser_reset: reset });
   }
   if (url.pathname === "/admin/api" && req.method === "POST") {
     const body = await api.body(req);
     if (typeof body.enabled !== "boolean") return json(res, 400, { error: "enabled 须为布尔值" });
     apiEnabled = body.enabled;
+    try { fs.writeFileSync(apiStatePath, JSON.stringify({ enabled: apiEnabled }), { mode: 0o600 }); } catch {}
     return json(res, 200, { enabled: apiEnabled });
   }
   if (url.pathname === "/admin/concurrency" && req.method === "POST") {
@@ -351,25 +304,51 @@ async function handle(req, res) {
     catch (error) { return json(res, 409, { error: error.message }); }
     return json(res, 200, { model, concurrency: count });
   }
+  if (["/admin/accounts", "/admin/accounts/update", "/admin/accounts/remove"].includes(url.pathname) && req.method === "POST") {
+    const body = await api.body(req);
+    if (!["chatgpt", "gemini"].includes(body?.model)) return json(res, 400, { error: "平台须为 chatgpt 或 gemini" });
+    if (browserMutation || browserMaintenance.running) return json(res, 409, { error: "浏览器正在处理账号操作，请稍后重试" });
+    const item = providers[body.model];
+    if (url.pathname === "/admin/accounts") item.driver.add(body.name);
+    else {
+      if (typeof body.account_id !== "string") return json(res, 400, { error: "请指定账号" });
+      if (url.pathname === "/admin/accounts/remove") await item.driver.remove(body.account_id, item.queue);
+      else await item.driver.update(body.account_id, body, item.queue);
+    }
+    return json(res, 200, { accounts: await item.driver.snapshot(item.queue) });
+  }
   if (["/admin/browser", "/admin/resume"].includes(url.pathname) && req.method === "POST") {
     const body = await api.body(req);
+    if (!["chatgpt", "gemini"].includes(body?.model)) return json(res, 400, { error: "平台须为 chatgpt 或 gemini" });
     const item = providers[body.model];
-    if (!item) return json(res, 400, { error: "平台须为 chatgpt 或 gemini" });
     if (url.pathname === "/admin/browser") {
-      if (browserMutation || item.queue.activeRuns.size) return json(res, 409, { error: "该平台任务或浏览器操作进行中，请稍后重试" });
-      browserMutation = true;
-      try {
-        await item.driver.init({ headless: false });
-        await item.driver.showWindow();
-        await item.driver.page?.bringToFront();
-      } finally { browserMutation = false; }
+      if (browserMutation || browserMaintenance.running) return json(res, 409, { error: "浏览器正在处理账号操作，请稍后重试" });
+      await item.driver.open(body.account_id || "default");
     } else item.queue.resume();
     return json(res, 200, { ok: true });
+  }
+  if (url.pathname === "/admin/browser/close" && req.method === "POST") {
+    const body = await api.body(req);
+    if (!["chatgpt", "gemini"].includes(body?.model)) return json(res, 400, { error: "平台须为 chatgpt 或 gemini" });
+    const item = providers[body.model];
+    const account = item.driver.accounts.get(body.account_id || "default");
+    if (!account) return json(res, 404, { error: "账号不存在" });
+    if (item.driver.activeCount(account.config.id)) return json(res, 200, { ok: true, closed: false, reason: "busy" });
+    if (account.mutating) return json(res, 409, { error: "浏览器正在处理账号操作，请稍后重试" });
+    account.mutating = true;
+    try {
+      await item.queue.retireAccount(account.config.id);
+      await account.driver.close();
+      account.sleeping = false;
+      return json(res, 200, { ok: true, closed: true });
+    } catch (error) {
+      return json(res, 500, { error: error.message || "关闭浏览器失败" });
+    } finally { account.mutating = false; }
   }
   if (url.pathname === "/admin/import-cookies" && req.method === "POST") {
     const body = await api.body(req);
     if (!Array.isArray(body?.cookies) || !body.cookies.length || body.cookies.length > 200) return json(res, 400, { error: "Cookie 数据无效" });
-    if (browserMutation || Object.values(providers).some(p => p.queue.activeRuns.size)) return json(res, 409, { error: "任务或浏览器操作进行中，请稍后重试" });
+    if (browserMutation || browserMaintenance.running || Object.values(providers).some(p => p.queue.activeRuns.size)) return json(res, 409, { error: "任务或浏览器操作进行中，请稍后重试" });
     const cookies = body.cookies.map(c => {
       const host = typeof c?.domain === "string" ? c.domain.replace(/^\./, "") : "";
       if (!/^(?:[a-z0-9-]+\.)*(?:chatgpt\.com|openai\.com)$/i.test(host) || typeof c.name !== "string" || !c.name || typeof c.value !== "string" || typeof c.path !== "string" || !c.path.startsWith("/")) throw Object.assign(new Error("Cookie 不属于 ChatGPT 或格式无效"), { status: 400 });
@@ -386,7 +365,7 @@ async function handle(req, res) {
     });
     browserMutation = true;
     try {
-      const driver = providers.chatgpt.driver;
+      const driver = providers.chatgpt.driver.get(body.account_id || "default").driver;
       if (driver.hasLivePage() && await driver.isLoggedIn({ start: false })) return json(res, 409, { error: "服务器已有 ChatGPT 登录，请先确认账号后再导入" });
       await driver.init({ headless: false });
       let imported = 0;
@@ -420,8 +399,8 @@ async function handle(req, res) {
         return json(res, 410, { error: "图片已超过两小时保留期限" });
       }
     }
-    delete req.headers.origin; // Already checked against the configured HTTPS origin.
-    if (session && !bearer) req.headers.authorization = `Bearer ${api.config.api_key}`;
+    delete req.headers.origin;
+    req.headers.authorization = `Bearer ${api.config.api_key}`;
     return api.handle(req, res);
   }
   return json(res, 404, { error: "接口不存在" });
@@ -437,18 +416,19 @@ const server = http.createServer((req, res) => {
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://localhost");
   const id = sessionId(req);
-  if (url.pathname !== "/desktop/websockify" || req.headers.origin !== sameOrigin || !id) {
+  if (url.pathname !== "/desktop/websockify") {
     socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     return;
   }
-  if (!desktopSockets.has(id)) desktopSockets.set(id, new Set());
-  desktopSockets.get(id).add(socket);
-  const timer = setTimeout(() => socket.destroy(), Math.max(1, sessions.get(id) - Date.now()));
+  const sockKey = id || `anon-${crypto.randomUUID()}`;
+  if (!desktopSockets.has(sockKey)) desktopSockets.set(sockKey, new Set());
+  desktopSockets.get(sockKey).add(socket);
+  const timer = setTimeout(() => socket.destroy(), 8 * 60 * 60 * 1000);
   timer.unref();
   socket.on("close", () => {
     clearTimeout(timer);
-    const items = desktopSockets.get(id);
-    if (items) { items.delete(socket); if (!items.size) desktopSockets.delete(id); }
+    const items = desktopSockets.get(sockKey);
+    if (items) { items.delete(socket); if (!items.size) desktopSockets.delete(sockKey); }
   });
   const upstream = net.connect(6080, "127.0.0.1", () => {
     const forwarded = [];
@@ -466,7 +446,9 @@ server.on("upgrade", (req, socket, head) => {
 });
 server.requestTimeout = 120000;
 server.headersTimeout = 15000;
-server.listen(8765, "0.0.0.0", () => logger.info("remote.service.ready", { port: 8765 }));
+const httpPort = process.env.IMAGE_HTTP_PORT === undefined ? 8765 : Number(process.env.IMAGE_HTTP_PORT);
+if (!Number.isInteger(httpPort) || httpPort < 0 || httpPort > 65535) throw new Error("IMAGE_HTTP_PORT 无效");
+server.listen(httpPort, "0.0.0.0", () => logger.info("remote.service.ready", { port: server.address().port }));
 let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;

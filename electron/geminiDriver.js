@@ -14,10 +14,47 @@ function conversationUrl(value) {
   } catch { return false; }
 }
 
+function imageFormat(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  if (buffer.length >= 57 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    && buffer.readUInt32BE(8) === 13 && buffer.toString('ascii', 12, 16) === 'IHDR'
+    && buffer.readUInt32BE(16) > 0 && buffer.readUInt32BE(20) > 0) {
+    let offset = 8, hasImageData = false, hasEnd = false;
+    while (offset + 12 <= buffer.length) {
+      const size = buffer.readUInt32BE(offset);
+      const end = offset + 12 + size;
+      if (end > buffer.length) return null;
+      const type = buffer.toString('ascii', offset + 4, offset + 8);
+      if (offset === 8 && type !== 'IHDR') return null;
+      if (type === 'IDAT') hasImageData = true;
+      if (type === 'IEND') {
+        if (size !== 0) return null;
+        hasEnd = true;
+        break;
+      }
+      offset = end;
+    }
+    if (hasImageData && hasEnd) return { extension: '.png', contentType: 'image/png' };
+  }
+  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+    && buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9) return { extension: '.jpg', contentType: 'image/jpeg' };
+  if (buffer.length >= 20 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+    const riffSize = buffer.readUInt32LE(4);
+    const chunk = buffer.toString('ascii', 12, 16);
+    const chunkSize = buffer.readUInt32LE(16);
+    if (riffSize >= 12 && riffSize + 8 <= buffer.length && ['VP8 ', 'VP8L', 'VP8X'].includes(chunk)
+      && chunkSize > 0 && chunkSize + 20 <= riffSize + 8) {
+      return { extension: '.webp', contentType: 'image/webp' };
+    }
+  }
+  return null;
+}
+
 class GeminiDriver extends ChatGPTDriver {
   constructor(paths) {
     super(paths);
     this.cfg = { ...this.cfg, chatgpt_url: 'https://gemini.google.com/app', login_url: 'https://gemini.google.com/app', new_chat_url: 'https://gemini.google.com/app', browser: { ...this.cfg.browser, cdp_port: 9322 } };
+    this.resultUrlPattern = /googleusercontent\.com|imagen|image_generation|generatedimage|gemini.*image|image_gen|\/image\//i;
   }
 
   loadState() {
@@ -54,12 +91,22 @@ class GeminiDriver extends ChatGPTDriver {
     try { return new URL(url).hostname === 'gemini.google.com'; } catch { return false; }
   }
 
-  async isLoggedIn({ start = true } = {}) {
+  async probeLoginState({ start = true } = {}) {
     try {
       if (start) await this.ensurePage();
-      if (!this.hasLivePage() || !this.pageUrl().startsWith('https://gemini.google.com/')) return false;
-      return await this.evaluate(() => !!document.querySelector('input-area-v2 .ql-editor[contenteditable="true"]') && !!document.querySelector('a[href*="accounts.google.com/SignOutOptions"],a[aria-label*="Google 账号"],a[aria-label*="Google Account"]'));
-    } catch { return false; }
+      if (!this.hasLivePage()) return 'unknown';
+      const { hostname, pathname } = new URL(this.pageUrl());
+      if (hostname === 'accounts.google.com' && /\/signin|\/ServiceLogin/i.test(pathname)) return 'login_required';
+      if (hostname !== 'gemini.google.com') return 'unknown';
+      return await this.evaluate(() => {
+        const account = document.querySelector('a[href*="accounts.google.com/SignOutOptions"],a[aria-label*="Google 账号"],a[aria-label*="Google Account"]');
+        if (account) return document.querySelector('input-area-v2 .ql-editor[contenteditable="true"]') ? 'ready' : 'unknown';
+        const signIn = [...document.querySelectorAll('a[href*="accounts.google.com/"]')].some(link =>
+          /^(sign in|登录|登入)$/i.test((link.innerText || link.getAttribute('aria-label') || '').trim())
+          && link.getClientRects().length > 0 && getComputedStyle(link).visibility === 'visible');
+        return signIn ? 'login_required' : 'unknown';
+      });
+    } catch { return 'unknown'; }
   }
 
   async openLogin() {
@@ -110,10 +157,10 @@ class GeminiDriver extends ChatGPTDriver {
 
   async waitForPageReady() {
     const deadline = Date.now() + 60000;
-    let stableSince = 0, rounds = 0, loggedIn = false;
+    let stableSince = 0, rounds = 0, loginState = 'unknown';
     while (Date.now() < deadline) {
-      loggedIn = await this.isLoggedIn({ start: false });
-      if (loggedIn) {
+      loginState = await this.probeLoginState({ start: false });
+      if (loginState === 'ready') {
         const state = await this.inputState();
         if (state.count) throw Object.assign(new Error(`Gemini 输入区已有 ${state.count} 张残留参考图，请显示浏览器清理后恢复该环境`), { blockWorker: true });
         if (state.text) throw Object.assign(new Error('Gemini 输入区已有未发送草稿，已保留，请检查后恢复该环境'), { blockWorker: true });
@@ -128,7 +175,9 @@ class GeminiDriver extends ChatGPTDriver {
       } else { stableSince = 0; rounds = 0; }
       await this.taskSleep(900);
     }
-    throw new Error(loggedIn ? 'Gemini 页面尚未恢复，请显示浏览器检查' : '请显示 Gemini 浏览器并登录 Google 账号');
+    throw new Error(loginState === 'login_required'
+      ? 'Gemini 登录态已失效，请显示浏览器并登录 Google 账号'
+      : 'Gemini 页面尚未恢复，请显示浏览器检查');
   }
 
   async openToolsMenu() {
@@ -263,6 +312,22 @@ class GeminiDriver extends ChatGPTDriver {
     return outPath;
   }
 
+  normalizeImageFile(file) {
+    const buffer = fs.readFileSync(file);
+    const format = imageFormat(buffer);
+    if (!format) {
+      fs.rmSync(file, { force: true });
+      throw new Error(`Gemini 保存结果不是有效图片（${buffer.length} 字节）`);
+    }
+    if (path.extname(file).toLowerCase() === format.extension) return file;
+    const base = path.join(path.dirname(file), path.basename(file, path.extname(file)));
+    let corrected = `${base}${format.extension}`;
+    let duplicate = 2;
+    while (fs.existsSync(corrected)) corrected = `${base}_${duplicate++}${format.extension}`;
+    fs.renameSync(file, corrected);
+    return corrected;
+  }
+
   async saveFullImage(responseIndex, jobId, prompt, name, queueIndex, queuePart) {
     const base = String(name || prompt || 'image').replace(/[\\/:*"<>|\r\n\t]/g, '_').replace(/\s+/g, '_').trim().slice(0, 30) || 'image';
     const prefix = queuePart ? `${Math.max(1, queueIndex)}-${queuePart}` : String(Math.max(1, queueIndex));
@@ -296,9 +361,12 @@ class GeminiDriver extends ChatGPTDriver {
         while (fs.existsSync(file)) file = path.join(dir, `${prefix}_${base}_${duplicate++}${suffix}`);
         this.assertTaskActive();
         await download.saveAs(file);
+        file = this.normalizeImageFile(file);
       }
     } catch (downloadErr) {
       this.assertTaskActive();
+      if (file && fs.existsSync(file)) fs.rmSync(file, { force: true });
+      file = null;
       logger.warn('gemini.download_button.fallback', { jobId, error: downloadErr.message || String(downloadErr) });
     }
 
@@ -309,11 +377,44 @@ class GeminiDriver extends ChatGPTDriver {
       let finalPath = fallbackFile;
       while (fs.existsSync(finalPath)) finalPath = path.join(dir, `${prefix}_${base}_${duplicate++}.png`);
       file = await this.downloadImageFromDom(responseIndex, finalPath);
+      file = this.normalizeImageFile(file);
       logger.info('gemini.image_saved_via_dom_fallback', { jobId, file });
     }
 
     if (!fs.existsSync(file) || !fs.statSync(file).size) throw new Error('Gemini 图片保存为空');
     return file;
+  }
+
+  async saveFullImageFromUrl(url, jobId, prompt, name, queueIndex, queuePart) {
+    const base = String(name || prompt || 'image').replace(/[\\/:*"<>|\r\n\t]/g, '_').replace(/\s+/g, '_').trim().slice(0, 30) || 'image';
+    const prefix = queuePart ? `${Math.max(1, queueIndex)}-${queuePart}` : String(Math.max(1, queueIndex));
+    const dir = path.join(this.outputDirValue, new Date().toISOString().slice(0, 10));
+    fs.mkdirSync(dir, { recursive: true });
+    const result = await this.evaluate(async (imageUrl) => {
+      try {
+        const response = await fetch(imageUrl, { credentials: 'include' });
+        if (!response.ok) return { status: response.status };
+        const buffer = await response.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let text = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) text += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        return { b64: btoa(text), contentType: response.headers.get('content-type') || '', status: response.status };
+      } catch { return { status: 0 }; }
+    }, url);
+    if (!result?.b64) throw new Error(`Gemini 网络图片下载无有效响应（HTTP ${Number(result?.status) || 0}）`);
+    this.assertTaskActive();
+    const buffer = Buffer.from(result.b64, 'base64');
+    const format = imageFormat(buffer);
+    if (!format) {
+      const contentType = String(result.contentType || '未知格式').split(';', 1)[0].slice(0, 60);
+      throw new Error(`Gemini 网络响应不是有效图片（${contentType}，${buffer.length} 字节）`);
+    }
+    const file = path.join(dir, `${prefix}_${base}${format.extension}`);
+    let finalPath = file, duplicate = 2;
+    while (fs.existsSync(finalPath)) finalPath = path.join(dir, `${prefix}_${base}_${duplicate++}${format.extension}`);
+    fs.writeFileSync(finalPath, buffer);
+    return finalPath;
   }
 
   async fillGeminiPrompt(prompt) {
@@ -354,7 +455,7 @@ class GeminiDriver extends ChatGPTDriver {
       await this.ensurePage();
       if (progress) await progress('ready', '等待 Gemini 页面就绪');
       await this.waitForPageReady();
-      await this.assertPrimaryComposerClear({ requireComposer: true });
+      await this.assertPrimaryComposerClear({ requireComposer: true, jobId, phase: 'before_task' });
       const files = [...new Set(inputImages.map(v => String(v || '').trim()).filter(Boolean))];
       this.automationDraft = { jobId, prompt, referenceCount: files.length, submissionAttempted: false };
       const before = await this.withUploadLock(files, progress, async () => {
@@ -404,7 +505,30 @@ class GeminiDriver extends ChatGPTDriver {
       if (progress) await progress('generating', '等待 Gemini 生成图片');
       const deadline = Date.now() + 600000;
       let fingerprint = '', stableSince = 0, rounds = 0;
+      const watcherUrls = new Set();
+      this.resultWatcher?.markSubmission?.();
       while (Date.now() < deadline) {
+        for (const item of (this.resultWatcher?.candidates?.() || [])) {
+          if (watcherUrls.has(item.url)) continue;
+          watcherUrls.add(item.url);
+          const finished = await this.responseState().then(s => !s.generating).catch(() => false);
+          if (finished) {
+            logger.info('gemini.image_via_network', { jobId, urlHost: new URL(item.url).hostname });
+            if (progress) await progress('image_done', '下载 Gemini 原尺寸图片');
+            try {
+              const file = await this.saveFullImageFromUrl(item.url, jobId, prompt, name, queueIndex, queuePart);
+              savedPaths.push(file);
+              this.setLastChatUrl(this.pageUrl());
+              return { success: true, image_paths: [file] };
+            } catch (error) {
+              logger.warn('gemini.network_image_rejected', {
+                jobId,
+                urlHost: new URL(item.url).hostname,
+                error: error.message || String(error),
+              });
+            }
+          }
+        }
         const current = await this.responseState();
         const index = current.responses - 1;
         const image = current.responses > before.responses ? current.results[index]?.[0] : null;
@@ -429,10 +553,14 @@ class GeminiDriver extends ChatGPTDriver {
       const recoverable = !!error.uploadCleaned && !!error.uploadUnsent && !error.uploadFatal;
       const blockWorker = !!error.blockWorker && !error.uploadFatal;
       const pauseQueue = !recoverable && !blockWorker;
+      if (this.isolatedWorkersUseNewPages) {
+        const screenshot = await this.captureFailureScreenshot(jobId);
+        if (screenshot) logger.warn('gemini.failure_screenshot', { jobId, file: path.basename(screenshot) });
+      }
       logger.warn('gemini.generate.failed', { jobId, touched, sent, kind: error.uploadKind || null, status: error.httpStatus || 0, pauseQueue, blockWorker, recoverable, error: error.message || String(error) });
       return { success: false, pauseQueue, blockWorker, recoverable, error: error.message || String(error) };
     } finally { this.busy = false; this.taskSignal = null; }
   }
 }
 
-module.exports = { GeminiDriver };
+module.exports = { GeminiDriver, imageFormat };

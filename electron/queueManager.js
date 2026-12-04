@@ -4,6 +4,9 @@ const fs = require("fs");
 const path = require("path");
 const logger = require("./logger");
 
+const WORKER_MAX_TASKS = 30;
+const WORKER_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
 function now() {
   return Date.now() / 1000;
 }
@@ -187,7 +190,7 @@ class QueueManager extends EventEmitter {
     const key = `${engine}:${slotId}`;
     let record = this.workerSlots.get(key);
     if (!record) {
-      record = { engine, worker: null, pending: null, conversationKey: null, used: false };
+      record = { engine, worker: null, pending: null, conversationKey: null, used: false, tasksHandled: 0, workerCreatedAt: 0 };
       this.workerSlots.set(key, record);
     }
     if (record.cleanupPending) throw new Error(`环境 ${slotId + 1} 的停止操作尚未退出，请稍后恢复环境`);
@@ -197,7 +200,7 @@ class QueueManager extends EventEmitter {
         record.retired = true;
         this.workerSlots.delete(key);
         await waitForSetup(this.driver.releaseIsolatedWorker(stale, { keep: true }), 5000, slotId, signal, "旧环境清理");
-        record = { engine, worker: null, pending: null, conversationKey: null, used: false };
+        record = { engine, worker: null, pending: null, conversationKey: null, used: false, tasksHandled: 0, workerCreatedAt: 0 };
         this.workerSlots.set(key, record);
       } else {
         if (!record.conversationKey) throw new Error(`环境 ${slotId + 1} 的标签已关闭且对话地址未知，请检查浏览器`);
@@ -212,13 +215,13 @@ class QueueManager extends EventEmitter {
         pending.then(worker => {
           if (record.retired) {
             this.driver.releaseIsolatedWorker(worker).catch(error => logger.warn("queue.worker.late_release_failed", { error: error.message || String(error) }));
-          } else if (record.pending === pending) { record.worker = worker; record.pending = null; }
+          } else if (record.pending === pending) { record.worker = worker; record.pending = null; record.workerCreatedAt = Date.now(); record.tasksHandled = 0; }
         }, () => { if (record.pending === pending) record.pending = null; });
       }
       const pending = record.pending;
       if (progress) await progress("ready", "等待会话准备完成");
       const worker = await waitForSetup(pending, 90000, slotId, signal);
-      if (!record.worker) record.worker = worker;
+      if (!record.worker) { record.worker = worker; record.workerCreatedAt = Date.now(); record.tasksHandled = 0; }
     }
     if (record.worker.hasPendingTaskOperations()) throw new Error(`环境 ${slotId + 1} 的上次浏览器操作尚未退出，请稍后恢复环境`);
     const current = record.worker.conversationKey(record.worker.pageUrl());
@@ -577,13 +580,16 @@ class QueueManager extends EventEmitter {
   async loop(token) {
     while (this.running && !this.stopFlag && token === this.runToken) {
       if (this.browserSwitching) { await new Promise(resolve => setTimeout(resolve, 250)); continue; }
-      while (this.running && !this.stopFlag && !this.browserSwitching && token === this.runToken && this.activeRuns.size < this.concurrency) {
+      const totalSlots = () => this.driver?.dispatchHoldReason?.()
+        ? 0
+        : Math.max(1, (this.driver?.enabledCount?.() || 1) * this.concurrency);
+      while (this.running && !this.stopFlag && !this.browserSwitching && token === this.runToken && this.activeRuns.size < totalSlots()) {
         const job = this.pickNext();
         if (!job) break;
-        const delay = this.concurrency > 1 ? 1000 - (Date.now() - this.lastDispatchAt) : 0;
+        const delay = totalSlots() > 1 ? 1000 - (Date.now() - this.lastDispatchAt) : 0;
         if (delay > 0) { await new Promise(resolve => setTimeout(resolve, delay)); continue; }
         this.lastDispatchAt = Date.now();
-        const slotId = Array.from({ length: this.concurrency }, (_, i) => i).find(i => !this.activeSlots.has(i) && !this.blockedSlots.has(i));
+        const slotId = Array.from({ length: totalSlots() }, (_, i) => i).find(i => !this.activeSlots.has(i) && !this.blockedSlots.has(i));
         if (slotId === undefined) {
           if (!this.activeRuns.size && this.blockedSlots.size) {
             this.pause("所有并发环境都暂不可用，请检查各标签后继续");
@@ -593,7 +599,13 @@ class QueueManager extends EventEmitter {
         this.activeSlots.add(slotId);
         const run = this.runJob(job, { slotId });
         this.activeRuns.add(run);
-        const release = () => { this.activeRuns.delete(run); this.activeSlots.delete(slotId); };
+    const release = () => {
+      this.activeRuns.delete(run);
+      this.activeSlots.delete(slotId);
+      if (!this.shuttingDown && this.resetFailedWorkers && job.status === "failed" && !job.stop_requested) {
+        this.resetWorker(slotId).catch(error => logger.warn("queue.worker.reset_failed_async", { slot: slotId + 1, error: error.message || String(error) }));
+      }
+    };
         run.then(release, release);
       }
       // Check for newly queued work even if another environment is still busy.
@@ -624,6 +636,7 @@ class QueueManager extends EventEmitter {
 
     let record = null;
     let preparing = true;
+    let retireAfterTask = false;
     try {
       const numbering = this.outputNumberingFor(job);
       await progress("ready", "准备会话");
@@ -657,7 +670,8 @@ class QueueManager extends EventEmitter {
       if (current || result.success) record.used = true;
       if (result.success) {
         job.image_paths = result.image_paths;
-        if (mismatch || !current) {
+        retireAfterTask = !!result.retireWorker || !!(mismatch || !current);
+        if ((mismatch || !current) && !(this.resetFailedWorkers && job.image_paths?.length)) {
           job.status = "failed";
           job.error = this.resetFailedWorkers ? "图片已保存，但无法确认当前环境的会话地址，环境将重置" : "图片已保存，但无法确认当前环境的会话地址，已暂停队列";
           job.stage = "failed";
@@ -674,7 +688,7 @@ class QueueManager extends EventEmitter {
         job.detail = job.error;
       }
       if (this.resetFailedWorkers) {
-        // The failed tab is retired in finally; other slots keep running.
+        // Server tasks retire their worker in finally so each job runs in a fresh tab.
       } else if (result.blockWorker) {
         this.blockedSlots.add(slotId);
         const available = Array.from({ length: this.concurrency }, (_, i) => i).some(i => !this.blockedSlots.has(i));
@@ -708,9 +722,18 @@ class QueueManager extends EventEmitter {
       }
     } finally {
       if (timer) clearTimeout(timer);
-      if (!this.shuttingDown && this.resetFailedWorkers && job.status === "failed") {
-        await this.resetWorker(slotId);
-        if (!job.stop_requested) this.emitEvent({ type: "job_updated", job: this.publicJob(job) });
+      if (!this.shuttingDown && this.resetFailedWorkers) {
+        let shouldReset = job.status === "failed" || retireAfterTask;
+        if (!shouldReset && record?.worker) {
+          record.tasksHandled = (record.tasksHandled || 0) + 1;
+          const ageMs = record.workerCreatedAt ? Date.now() - record.workerCreatedAt : 0;
+          if (record.tasksHandled >= WORKER_MAX_TASKS || (record.workerCreatedAt && ageMs >= WORKER_MAX_AGE_MS)) {
+            shouldReset = true;
+            logger.info("queue.worker.rotating", { slot: slotId + 1, tasks: record.tasksHandled, age_min: Math.round(ageMs / 60000) });
+          }
+        }
+        if (shouldReset) await this.resetWorker(slotId);
+        if (job.status === "failed" && !job.stop_requested) this.emitEvent({ type: "job_updated", job: this.publicJob(job) });
       }
       this.taskControls.delete(job.job_id);
       if (!this.shuttingDown && job.stop_requested && job.status === "failed") {

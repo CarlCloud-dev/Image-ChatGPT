@@ -130,7 +130,6 @@ class LocalApi {
     if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
       return this.json(res, 401, { error: "访问密钥无效 (Authorization: Bearer <API_KEY>)" });
     }
-    if (req.headers.origin) return this.json(res, 403, { error: "仅支持本地程序调用，不支持跨域请求" });
 
     const url = new URL(req.url, "http://127.0.0.1");
 

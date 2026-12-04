@@ -124,7 +124,7 @@ function isLoginOrChallengeUrl(url) {
 
 function findBrowserExecutable(engine, browserCfg) {
   const explicitPath = String(
-    browserCfg[`${engine}_path`] || process.env[`IMAGE_CHATGPT_${engine.toUpperCase()}_PATH`] || "",
+    browserCfg[`${engine}_path`] || process.env[`IMAGE_WEB_${engine.toUpperCase()}_PATH`] || process.env[`IMAGE_CHATGPT_${engine.toUpperCase()}_PATH`] || "",
   ).trim();
   const appFolder = engine === "edge" ? ["Microsoft", "Edge", "Application", "msedge.exe"] : ["Google", "Chrome", "Application", "chrome.exe"];
   const candidates = [
@@ -153,6 +153,7 @@ class ChatGPTDriver {
     this.activeWorkers = 0;
     this.workerGeneration = 0;
     this.mainPageRecoveryPromise = null;
+    this.mainPageRecoveryEpoch = 0;
     this.pendingAutomationAttachments = null;
     this.automationDraft = null;
     this.inputCoordinator = { tail: Promise.resolve() };
@@ -161,6 +162,7 @@ class ChatGPTDriver {
     this.stagedReferences = null;
     this.taskSignal = null;
     this.pendingTaskOperations = new Set();
+    this.resultWatcher = null;
     this.windowVisible = false;
     this.outputDirValue = paths.outputDir;
     this.lastChatUrl = null;
@@ -218,7 +220,29 @@ class ChatGPTDriver {
 
   list(key) {
     const block = this.cfg[key] || {};
-    return Array.isArray(block.selectors) ? block.selectors : [];
+    const configured = Array.isArray(block.selectors) ? block.selectors : [];
+    if (key !== "composer" || !this.isolatedWorkersUseNewPages) return configured;
+
+    // Server workers are unattended: never fall back to an arbitrary editor
+    // elsewhere on the page. Keep specific user/legacy selectors, and add
+    // scoped fallbacks for the current ChatGPT and Gemini composers.
+    const normalize = selector => String(selector || "").replace(/[\s'"]/g, "").toLowerCase();
+    const broad = value => /^(?:textarea|(?:div|\*)?\[contenteditable(?:=true)?\](?:\[role=textbox\])?)$/.test(value);
+    const safe = configured.filter(selector => typeof selector === "string" && selector.trim() && !broad(normalize(selector)));
+    const legacy = safe.filter(selector => normalize(selector) === "textarea[data-id=root]");
+    const primary = safe.filter(selector => normalize(selector) !== "textarea[data-id=root]");
+    return [...new Set(["input-area-v2 .ql-editor[contenteditable='true'][role='textbox']",
+      ...primary,
+      "div.ProseMirror[contenteditable='true'][role='textbox'][aria-label*='ChatGPT' i]",
+      "form:has(input[type='file'][multiple]) div.ProseMirror[contenteditable='true'][role='textbox']",
+      "[class*='ComposerLayoutInput'] [contenteditable='true'][role='textbox']",
+      "[class*='ComposerLayout'] [contenteditable='true'][role='textbox']",
+      "[class*='ComposerLayout'] textarea",
+      "[data-testid*='composer'] [contenteditable='true'][role='textbox']",
+      "[data-testid*='composer'] textarea",
+      "form:has(button[data-testid='send-button']) [contenteditable='true'][role='textbox']",
+      "form:has(button[data-testid='send-button']) textarea",
+      ...legacy])];
   }
 
   timing(name, fallback) {
@@ -261,6 +285,7 @@ class ChatGPTDriver {
   hasLivePage() {
     return !!(
       this.browser && this.browser.isConnected() && this.context && this.page && !this.page.isClosed()
+      && this.pageFailure?.page !== this.page
     );
   }
 
@@ -274,10 +299,13 @@ class ChatGPTDriver {
     if (this.isolatedWorkersUseNewPages) {
       this.workerGeneration += 1;
       this.activeWorkers = 0;
+      this.mainPageRecoveryPromise = null;
+      this.mainPageRecoveryEpoch = (this.mainPageRecoveryEpoch || 0) + 1;
     }
     this.browser = null;
     this.context = null;
     this.page = null;
+    this.pageFailure = null;
     this.cdpSession = null;
     this.cdpPort = null;
     this.nativeWindowHandles = [];
@@ -332,7 +360,7 @@ class ChatGPTDriver {
     if (!page || page.isClosed() || !this.isManagedPageUrl(page.url()) || isLoginOrChallengeUrl(page.url())) return false;
     try {
       return await page.evaluate((slotNumber) => {
-        const rootId = "__image_chatgpt_hide_window_control__";
+        const rootId = "__image_web_hide_window_control__";
         const existing = document.getElementById(rootId);
         if (existing) {
           if (typeof existing.__imageChatGptReset === "function") existing.__imageChatGptReset();
@@ -343,7 +371,7 @@ class ChatGPTDriver {
 
         const host = document.createElement("div");
         host.id = rootId;
-        host.setAttribute("aria-label", "Image-ChatGPT 窗口控制");
+        host.setAttribute("aria-label", "image-web 窗口控制");
         host.style.cssText = "position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;pointer-events:auto;";
         const shadow = host.attachShadow({ mode: "closed" });
         const bar = document.createElement("div");
@@ -588,52 +616,150 @@ class ChatGPTDriver {
   async ensurePage({ headless = true } = {}) {
     if (this.mainPageRecoveryPromise) await this.mainPageRecoveryPromise;
     if (!this.hasLivePage() && this.browser && this.browser.isConnected() && this.context) {
-      this.mainPageRecoveryPromise = (async () => {
+      const generation = this.workerGeneration;
+      const epoch = this.mainPageRecoveryEpoch = (this.mainPageRecoveryEpoch || 0) + 1;
+      const context = this.context;
+      let recoveryPage = null;
+      const checkGeneration = () => {
+        if (this.isolatedWorkersUseNewPages && (generation !== this.workerGeneration || epoch !== this.mainPageRecoveryEpoch)) throw new Error("浏览器已断开，主标签恢复已取消");
+      };
+      const operation = (async () => {
         await this.detachDebugger();
-        const page = await this.context.newPage();
-        this.page = page;
-        this.pageControlsReadyFor = null;
+        checkGeneration();
+        const page = recoveryPage = await context.newPage();
+        if (this.isolatedWorkersUseNewPages && (generation !== this.workerGeneration || epoch !== this.mainPageRecoveryEpoch)) {
+          page.close().catch(() => {});
+          throw new Error("浏览器已断开，主标签恢复已取消");
+        }
+        if (!this.isolatedWorkersUseNewPages) {
+          this.page = page;
+          this.pageControlsReadyFor = null;
+        }
         page.setDefaultTimeout(this.timing("selector_timeout_ms", 15000));
         await page.goto(this.cfg.new_chat_url || this.cfg.chatgpt_url || "https://chatgpt.com/", { waitUntil: "domcontentloaded" });
+        checkGeneration();
+        this.page = page;
+        this.pageControlsReadyFor = null;
         await this.ensureAuthenticatedPageWindowControls();
       })();
-      try { await this.mainPageRecoveryPromise; } finally { this.mainPageRecoveryPromise = null; }
+      let timer;
+      const deadline = this.isolatedWorkersUseNewPages ? this.timing("main_page_recovery_timeout_ms", 25000) : 0;
+      const recovery = (async () => {
+        try {
+          await (deadline > 0 ? Promise.race([operation, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error("浏览器主标签恢复超时，环境将重建"), { code: "MAIN_PAGE_RECOVERY_TIMEOUT" })), deadline);
+          })]) : operation);
+        } catch (error) {
+          if (error.code === "MAIN_PAGE_RECOVERY_TIMEOUT" && this.isolatedWorkersUseNewPages && epoch === this.mainPageRecoveryEpoch) {
+            this.mainPageRecoveryEpoch += 1;
+            if (this.page === recoveryPage) { this.page = null; this.pageControlsReadyFor = null; }
+            if (recoveryPage && !recoveryPage.isClosed()) recoveryPage.close().catch(() => {});
+          }
+          if (error.code === "MAIN_PAGE_RECOVERY_TIMEOUT" && this.isolatedWorkersUseNewPages
+              && generation === this.workerGeneration && !this.activeWorkers) {
+            const child = this.browserProcess;
+            this.resetRuntimeRefs();
+            if (child && child.exitCode === null && !child.signalCode) {
+              child.kill();
+              await new Promise(resolve => {
+                let done = false;
+                const finish = () => { if (done) return; done = true; clearTimeout(wait); child.removeListener('exit', finish); resolve(); };
+                const wait = setTimeout(finish, 3000);
+                child.once('exit', finish);
+                if (child.exitCode !== null || child.signalCode) finish();
+              });
+            }
+            if (this.browserProcess === child && (!child || child.exitCode !== null || child.signalCode)) this.browserProcess = null;
+            logger.warn("system_browser.main_page_recovery.timeout", { generation });
+          }
+          throw error;
+        } finally { clearTimeout(timer); }
+      })();
+      this.mainPageRecoveryPromise = recovery;
+      try { await recovery; } finally { if (this.mainPageRecoveryPromise === recovery) this.mainPageRecoveryPromise = null; }
     }
     if (!this.hasLivePage() && this.activeWorkers > 0) throw new Error("浏览器已断开，请等待当前并发任务结束后检查浏览器");
+    if (this.isolatedWorkersUseNewPages && !this.hasLivePage() && !this.browser && this.browserProcess && this.browserProcess.exitCode === null && !this.browserProcess.signalCode) {
+      const child = this.browserProcess;
+      const exitDeadline = Date.now() + 8000;
+      while (child.exitCode === null && !child.signalCode && Date.now() < exitDeadline) {
+        await new Promise(resolve => { const t = setTimeout(resolve, 300); child.once('exit', () => { clearTimeout(t); resolve(); }); });
+      }
+      if (child.exitCode === null && !child.signalCode) {
+        logger.warn("system_browser.old_process_stuck", { pid: child.pid });
+        child.kill('SIGKILL');
+        const killDeadline = Date.now() + 3000;
+        while (child.exitCode === null && !child.signalCode && Date.now() < killDeadline) {
+          await new Promise(resolve => { const t = setTimeout(resolve, 200); child.once('exit', () => { clearTimeout(t); resolve(); }); });
+        }
+      }
+      if (this.browserProcess === child) this.browserProcess = null;
+      if (child.exitCode === null && !child.signalCode) throw new Error("旧浏览器进程未能退出，已强制终止");
+    }
     if (!this.hasLivePage()) await this.init({ headless });
     return this.page;
   }
 
   async readComposerDraft() {
-    return this.evaluate((selectors) => {
+    return this.evaluate((selectors, isolated) => {
+      const normalize = value => String(value || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
       const visible = el => {
         const r = el.getBoundingClientRect(), style = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+        return r.width > 0 && r.height > 0 && style.display !== "none" && style.visibility !== "hidden" && (!isolated || (Number(style.opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]')));
       };
-      for (const selector of selectors) {
+      for (const [selectorIndex, selector] of selectors.entries()) {
         for (const el of document.querySelectorAll(selector)) {
           if (!visible(el)) continue;
-          const value = typeof el.value === "string" ? el.value : (el.innerText || el.textContent || "");
-          return { found: true, text: String(value).replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim() };
+          const mode = typeof el.value === "string" ? "value" : typeof el.innerText === "string" && (isolated || el.innerText) ? "innerText" : "textContent";
+          const value = mode === "value" ? el.value : mode === "innerText" ? el.innerText : el.textContent;
+          const text = normalize(value);
+          return { found: true, text, selectorIndex, mode, tag: el.tagName, rawLength: normalize(el.textContent).length };
         }
       }
       return { found: false, text: "" };
-    }, ["input-area-v2 .ql-editor[contenteditable='true'][role='textbox']", ...this.list("composer")]);
+    }, ["input-area-v2 .ql-editor[contenteditable='true'][role='textbox']", ...this.list("composer")], Boolean(this.isolatedWorkersUseNewPages));
   }
 
-  async assertPrimaryComposerClear({ requireComposer = false } = {}) {
+  async assertPrimaryComposerClear({ requireComposer = false, jobId = null, phase = "unspecified" } = {}) {
     const label = this.workerSlot ? `环境 ${this.workerSlot}` : "主标签";
     const conflict = message => Object.assign(new Error(message), { blockWorker: true });
     if (!this.hasLivePage() || !this.isManagedPageUrl(this.pageUrl())) {
       if (requireComposer) throw conflict(`${label}尚未打开可确认的输入区，请检查登录状态`);
       return;
     }
-    const info = await this.readComposerDraft();
+    let info = await this.readComposerDraft();
+    if (info.text && this.isolatedWorkersUseNewPages) {
+      // Hydration can temporarily show stale content. A real draft remains a
+      // conflict; never clear or send it as part of this check.
+      await this.taskSleep(400);
+      info = await this.readComposerDraft();
+    }
     if (!info.found) {
       if (requireComposer) throw conflict(`${label}输入区尚未就绪，请检查后重试`);
       return;
     }
-    if (info.text) throw conflict(`${label}输入区有无法确认归属的草稿，已保留，请检查后恢复该环境`);
+    // ChatGPT restores unsent drafts across newly opened tabs. Only remove an
+    // exact prompt from a finished server job; unrelated/manual drafts stay intact.
+    const restoredJobId = info.text && this.isolatedWorkersUseNewPages && this.workerSlot
+      && !this.usesPrimaryPage && phase === "before_task" && this.findAutomationDraft?.(info.text);
+    if (restoredJobId) {
+      const composer = await this.trySelectors(this.list("composer"), { timeout: 4000 });
+      await this.typeText(composer.sel, "", composer.index);
+      const attachments = typeof this.inputState === "function" ? await this.inputState() : await this.composerAttachmentState();
+      if (attachments.count) {
+        this.pendingAutomationAttachments = { count: attachments.count, submissionAttempted: false };
+        if (!(await this.clearPendingAutomationAttachments())) throw conflict(`${label}上次任务的参考图尚未清除，环境将重置`);
+      }
+      info = await this.readComposerDraft();
+      if (!info.found) throw conflict(`${label}输入区尚未就绪，环境将重置`);
+      logger.info("composer.restored_automation_draft.cleared", { jobId, restoredJobId, slot: this.workerSlot });
+    }
+    const diagnostic = { jobId: jobId || this.automationDraft?.jobId || null, slot: this.workerSlot || null, phase, selectorIndex: info.selectorIndex ?? null, mode: info.mode || null, tag: info.tag || null, textLength: info.text.length, rawLength: info.rawLength ?? null };
+    if (info.text) {
+      logger.warn("composer.draft.conflict", diagnostic);
+      throw conflict(`${label}输入区有无法确认归属的草稿，已保留，请检查后恢复该环境`);
+    }
+    if (info.mode === "innerText" && info.rawLength > 0) logger.info("composer.hidden_text_ignored", diagnostic);
     const state = typeof this.inputState === "function" ? await this.inputState() : await this.composerAttachmentState();
     if (state.count || state.busy) throw conflict(`${label}有未发送或正在上传的参考图，请检查后恢复该环境`);
   }
@@ -703,6 +829,26 @@ class ChatGPTDriver {
       page = usesPrimaryPage ? this.page : await reservedContext.newPage();
       checkGeneration();
       page.setDefaultTimeout(this.timing("selector_timeout_ms", 15000));
+      const resultUrls = [];
+      const seenUrls = new Set();
+      const resultUrlPattern = this.resultUrlPattern instanceof RegExp ? this.resultUrlPattern : /oaiusercontent\.com|multimodal.*image|files\.oai|backend-api.*image|gpt-image|image_gen|dalle|estuary.*image|gen_image|\/image\//i;
+      let baseline = Date.now();
+      const onResponse = async (response) => {
+        try {
+          const url = response.url();
+          if (response.status() !== 200 || seenUrls.has(url)) return;
+          if (!resultUrlPattern.test(url)) return;
+          seenUrls.add(url);
+          resultUrls.push({ url, at: Date.now() });
+        } catch {}
+      };
+      page.on("response", onResponse);
+      const workerResult = {
+        urls: resultUrls,
+        markSubmission() { baseline = Date.now(); },
+        candidates() { return resultUrls.filter(item => item.at >= baseline); },
+        dispose: () => { try { page.off("response", onResponse); } catch {} },
+      };
       const worker = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
         page,
         cdpSession: null,
@@ -721,6 +867,8 @@ class ChatGPTDriver {
         usesPrimaryPage,
         workerGeneration: reservedGeneration,
         workerReleased: false,
+        pageFailure: null,
+        resultWatcher: workerResult,
       });
       // Parallel conversations must not replace the user's saved main conversation.
       worker.setLastChatUrl = () => false;
@@ -767,6 +915,7 @@ class ChatGPTDriver {
       if (worker.workerReleased) return;
       worker.workerReleased = true;
     }
+    try { worker.resultWatcher?.dispose?.(); } catch {}
     try {
       if (!keep && this.isolatedWorkersUseNewPages && !worker.usesPrimaryPage && worker.page && !worker.page.isClosed()) await worker.page.close();
       await worker.detachDebugger();
@@ -799,6 +948,7 @@ class ChatGPTDriver {
 
   assertTaskActive() {
     if (this.taskSignal?.aborted) throw this.taskSignal.reason;
+    if (this.pageFailure?.page === this.page && this.page) throw this.pageFailure.error;
   }
 
   async withInputLock(action) {
@@ -890,7 +1040,7 @@ class ChatGPTDriver {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       this.assertTaskActive();
       this.uploadCoordinator.check();
-      await this.assertPrimaryComposerClear({ requireComposer: true });
+      await this.assertPrimaryComposerClear({ requireComposer: true, phase: "before_reference_upload" });
       this.uploadCoordinator.check();
       this.uploadAttempt?.dispose();
       this.uploadAttempt = watchUpload(this.page, this.uploadCoordinator, this.workerSlot, uploadFiles, maxBytes);
@@ -1000,9 +1150,27 @@ class ChatGPTDriver {
     const page = await this.ensurePage();
     this.assertTaskActive();
     const serializedArgs = JSON.stringify(args).replace(/</g, "\\u003c");
-    const result = await this.taskOperation(page.evaluate(`(${fn.toString()})(...${serializedArgs})`));
-    this.assertTaskActive();
-    return result;
+    let timer;
+    try {
+      const evaluation = page.evaluate(`(${fn.toString()})(...${serializedArgs})`);
+      const timeoutMs = this.isolatedWorkersUseNewPages && this.busy
+        ? Math.max(1000, this.timing("page_evaluation_timeout_ms", 60000)) : 0;
+      const operation = timeoutMs ? Promise.race([evaluation, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("浏览器标签长时间无响应，环境将重置"), { code: "PAGE_UNRESPONSIVE" })), timeoutMs);
+      })]) : evaluation;
+      const result = await this.taskOperation(operation);
+      this.assertTaskActive();
+      return result;
+    } catch (error) {
+      if (this.isolatedWorkersUseNewPages && (error.code === "PAGE_UNRESPONSIVE"
+        || /Target crashed|Page crashed|Target page, context or browser has been closed|Target closed|Session closed/i.test(error.message || ""))) {
+        const failure = error.code === "PAGE_UNRESPONSIVE" ? error
+          : Object.assign(new Error("浏览器标签已崩溃或断开，环境将重置；本次任务不会重复发送"), { code: "PAGE_UNAVAILABLE" });
+        this.pageFailure = { page, error: failure };
+        throw failure;
+      }
+      throw error;
+    } finally { clearTimeout(timer); }
   }
 
   async ensureDebugger() {
@@ -1038,7 +1206,14 @@ class ChatGPTDriver {
           const locator = page.locator(sel);
           const count = await locator.count();
           for (let index = 0; index < count; index += 1) {
-            if (!visibleOnly || await locator.nth(index).isVisible()) return { sel, index };
+            const item = locator.nth(index);
+            if (!visibleOnly) return { sel, index };
+            if (!(await item.isVisible())) continue;
+            if (this.isolatedWorkersUseNewPages && !(await item.evaluate(el => {
+              const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+              return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]');
+            }))) continue;
+            return { sel, index };
           }
         } catch (error) {
           // A ChatGPT route change can invalidate its old JavaScript context.
@@ -1169,10 +1344,10 @@ class ChatGPTDriver {
     const deadline = Date.now() + 4000;
     let actualLength = 0;
     while (Date.now() < deadline) {
-      const actual = await this.evaluate((sel, matchIndex) => {
+      const actual = await this.evaluate((sel, matchIndex, isolated) => {
         const el = document.querySelectorAll(sel)[matchIndex];
-        return el ? { found: true, text: typeof el.value === "string" ? el.value : (el.innerText || el.textContent || "") } : { found: false, text: "" };
-      }, selector, index);
+        return el ? { found: true, text: typeof el.value === "string" ? el.value : (isolated && typeof el.innerText === "string" ? el.innerText : el.innerText || el.textContent || "") } : { found: false, text: "" };
+      }, selector, index, Boolean(this.isolatedWorkersUseNewPages));
       actualLength = normalize(actual.text).length;
       if (actual.found && normalize(actual.text) === expected) return;
       await this.taskSleep(150);
@@ -1181,14 +1356,18 @@ class ChatGPTDriver {
     throw new Error(expected ? "ChatGPT 输入框未完整写入提示词，请检查后重试" : "ChatGPT 输入框未能清空，请检查后重试");
   }
 
-  async isLoggedIn({ start = true } = {}) {
+  async isLoggedIn(options) {
+    return (await this.probeLoginState(options)) === "ready";
+  }
+
+  async probeLoginState({ start = true } = {}) {
     try {
       if (start) await this.ensurePage();
-      if (!this.hasLivePage()) return false;
-      const url = this.pageUrl();
-      if (!url.includes("chatgpt.com") || url.includes("/auth/") || url.toLowerCase().includes("login")) {
-        return false;
-      }
+      if (!this.hasLivePage()) return "unknown";
+      const { hostname, pathname } = new URL(this.pageUrl());
+      if (hostname === "auth.openai.com") return "login_required";
+      if (hostname !== "chatgpt.com") return "unknown";
+      if (/^\/(?:auth(?:\/|$)|login(?:\/|$))/.test(pathname)) return "login_required";
       const state = await this.evaluate((composerSelectors, loggedOutSelectors) => {
         const isVisible = (el) => {
           if (!el) return false;
@@ -1208,13 +1387,21 @@ class ChatGPTDriver {
           return /^(log in|sign up|登录|注册)$/i.test((el.innerText || el.textContent || "").trim());
         });
         return {
+          hasProfileMenu: hasVisible([
+            "button[data-testid='profile-button']",
+            "button[aria-label='Open profile menu' i]",
+            "button[aria-label='打开个人资料菜单']",
+            "button[aria-label='打开个人档案菜单']",
+          ]),
           hasComposer: hasVisible(composerSelectors),
           hasLoggedOutControl: hasVisible(loggedOutSelectors) || loggedOutButton,
         };
       }, this.list("composer"), this.list("logged_out_indicator"));
-      return !!(state && state.hasComposer && !state.hasLoggedOutControl);
+      if (state?.hasProfileMenu) return "ready";
+      if (state?.hasLoggedOutControl) return "login_required";
+      return state?.hasComposer ? "ready" : "unknown";
     } catch {
-      return false;
+      return "unknown";
     }
   }
 
@@ -1381,27 +1568,31 @@ class ChatGPTDriver {
   async assertChatReady() {
     await this.ensurePage();
     const url = this.pageUrl();
-    if (!url.includes("chatgpt.com")) {
-      throw new Error(`当前页面不在 chatgpt.com(实际 URL: ${url})。请显示浏览器检查验证状态。`);
-    }
-    if (url.includes("/auth/") || url.toLowerCase().includes("login")) {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === "auth.openai.com" || (hostname === "chatgpt.com" && /^\/(?:auth|login)(?:\/|$)/i.test(pathname))) {
       throw new Error("当前在登录页,登录态已失效。请先登录 ChatGPT。");
     }
+    if (hostname !== "chatgpt.com") {
+      throw new Error(`当前页面不在 chatgpt.com(实际 URL: ${url})。请显示浏览器检查验证状态。`);
+    }
     const cf = await this.evaluate(() => {
-      const text = (document.body && document.body.innerText) || "";
-      return /just a moment|checking your browser|cloudflare/i.test(text) || /just a moment/i.test(document.title || "");
+      if (/^just a moment\b|^checking your browser\b/i.test(document.title || "")) return true;
+      return [...document.querySelectorAll('#challenge-stage,#challenge-running,form#challenge-form')].some(el => {
+        const box = el.getBoundingClientRect();
+        return box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === "visible";
+      });
     }).catch(() => false);
     if (cf) throw new Error("检测到 Cloudflare 验证页面。请显示浏览器手动完成验证。");
     await this.ensureAuthenticatedPageWindowControls();
   }
 
   async composerInteractionState() {
-    return this.evaluate((composerSelectors) => {
+    return this.evaluate((composerSelectors, isolated) => {
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && (!isolated || !el.closest('[hidden],[aria-hidden="true"]'));
       };
       for (const selector of composerSelectors) {
         for (const el of document.querySelectorAll(selector)) {
@@ -1428,7 +1619,31 @@ class ChatGPTDriver {
         writable: false,
         centered: false,
       };
-    }, this.list("composer")).catch(() => ({ documentReady: false, hasComposer: false, writable: false, centered: false }));
+    }, this.list("composer"), Boolean(this.isolatedWorkersUseNewPages)).catch(() => ({ documentReady: false, hasComposer: false, writable: false, centered: false }));
+  }
+
+  async activatePendingHomeComposer() {
+    if (!this.isolatedWorkersUseNewPages) return false;
+    const page = await this.ensurePage();
+    const { hostname, pathname } = new URL(this.pageUrl());
+    if (hostname !== "chatgpt.com" || pathname !== "/") return false;
+    const pending = page.locator("textarea#pending-home-input:visible").first();
+    if (!(await pending.isVisible())) return false;
+    // The homepage textarea only mounts the actual editor on interaction.
+    // Wait for that editor before checking drafts, attaching files or writing.
+    const draft = await pending.inputValue({ timeout: 1000 }).catch(() => null);
+    if (draft === null) return false;
+    if (draft.trim()) {
+      throw Object.assign(new Error("首页输入区已有未发送草稿，已保留，请检查后恢复该环境"), { blockWorker: true });
+    }
+    this.assertTaskActive();
+    try {
+      await this.taskOperation(pending.click({ timeout: 1500 }));
+      return true;
+    } catch {
+      this.assertTaskActive();
+      return false;
+    }
   }
 
   async waitForChatPageReady({ timeoutSec, minWaitSec = 0, stableRounds } = {}) {
@@ -1440,11 +1655,17 @@ class ChatGPTDriver {
     const notBefore = Date.now() + Math.max(0, Number(minWaitSec) || 0) * 1000;
     let readyRounds = 0;
     let lastState = null;
+    let nextActivationAt = 0;
+    let pendingActivated = false;
 
     while (Date.now() < deadline) {
       const state = await this.composerInteractionState();
       const finished = await this.isGenerationFinished();
       lastState = { ...state, finished };
+      if (this.isolatedWorkersUseNewPages && state.documentReady && !state.hasComposer && finished && Date.now() >= nextActivationAt) {
+        nextActivationAt = Date.now() + 2000;
+        pendingActivated = await this.activatePendingHomeComposer() || pendingActivated;
+      }
       if (Date.now() >= notBefore && state.documentReady && state.hasComposer && state.writable && finished) {
         readyRounds += 1;
         if (readyRounds >= requiredStableRounds) return;
@@ -1456,6 +1677,9 @@ class ChatGPTDriver {
     const detail = lastState
       ? `documentReady=${lastState.documentReady}, composer=${lastState.hasComposer}, writable=${lastState.writable}, generationFinished=${lastState.finished}`
       : "无法读取页面状态";
+    if (pendingActivated && !lastState?.hasComposer) {
+      throw new Error("已打开 ChatGPT 首页输入区，但完整编辑器未就绪，请显示浏览器检查");
+    }
     throw new Error(`ChatGPT 页面尚未恢复到可继续处理任务的状态(${detail})。请显示浏览器检查页面。`);
   }
 
@@ -1492,8 +1716,8 @@ class ChatGPTDriver {
           if (!(input instanceof HTMLInputElement) || input.type !== 'file' || input.disabled || input.hasAttribute('capture')) continue;
           if (count > 1 && !input.multiple) continue;
           const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-          input.setAttribute('data-image-chatgpt-upload', token);
-          return { selector: `input[data-image-chatgpt-upload="${token}"]`, configuredSelector: selector, index, multiple: input.multiple };
+          input.setAttribute('data-image-web-upload', token);
+          return { selector: `input[data-image-web-upload="${token}"]`, configuredSelector: selector, index, multiple: input.multiple };
         }
       }
       return null;
@@ -1529,12 +1753,12 @@ class ChatGPTDriver {
     try {
       await this.sendDevToolsCommand("DOM.setFileInputFiles", { files, nodeId: node.nodeId });
     } finally {
-      try { await this.sendDevToolsCommand("DOM.removeAttribute", { nodeId: node.nodeId, name: "data-image-chatgpt-upload" }); } catch {}
+      try { await this.sendDevToolsCommand("DOM.removeAttribute", { nodeId: node.nodeId, name: "data-image-web-upload" }); } catch {}
     }
   }
 
   async composerAttachmentState() {
-    return this.evaluate((composerSelectors) => {
+    return this.evaluate((composerSelectors, isolated) => {
       const visible = (el) => {
         if (!el) return false;
         const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
@@ -1542,7 +1766,7 @@ class ChatGPTDriver {
       };
       let composer = null;
       for (const selector of composerSelectors) {
-        try { composer = Array.from(document.querySelectorAll(selector)).find(visible) || null; } catch (_) {}
+        try { composer = Array.from(document.querySelectorAll(selector)).find(el => visible(el) && (!isolated || (Number(getComputedStyle(el).opacity || 1) > 0 && !el.closest('[hidden],[aria-hidden="true"]')))) || null; } catch (_) {}
         if (composer) break;
       }
       let root = composer
@@ -1629,7 +1853,7 @@ class ChatGPTDriver {
         signature,
         uploadError,
       };
-    }, this.list('composer'));
+    }, this.list('composer'), Boolean(this.isolatedWorkersUseNewPages));
   }
 
   async waitUploadSettled(expectedCount, timeoutSec = 120) {
@@ -1796,22 +2020,22 @@ class ChatGPTDriver {
     return this.list("send_button").filter((selector) => selector && selector !== "div#composer-background button:last-of-type");
   }
 
-  async capturePromptSubmissionState(prompt) {
+  async capturePromptSubmissionState(prompt, previousUserKey = null) {
     const expected = String(prompt || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
-    return this.evaluate((composerSelectors, expectedText) => {
+    return this.evaluate((composerSelectors, expectedText, isolated, previousKey) => {
       const normalize = (value) => String(value || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0 && (!isolated || !el.closest('[hidden],[aria-hidden="true"]'));
       };
       let composerText = "";
       let composerFound = false;
       for (const selector of composerSelectors) {
         for (const el of document.querySelectorAll(selector)) {
           if (isVisible(el)) {
-            composerText = normalize(typeof el.value === "string" ? el.value : (el.innerText || el.textContent || ""));
+            composerText = normalize(typeof el.value === "string" ? el.value : (isolated && typeof el.innerText === "string" ? el.innerText : el.innerText || el.textContent || ""));
             composerFound = true;
             break;
           }
@@ -1828,15 +2052,31 @@ class ChatGPTDriver {
         user.__imageChatGptMessageKey = `node:${window.__imageChatGptMessageSequence}`;
       }
       const lastUserKey = message?.getAttribute('data-message-id') || message?.getAttribute('data-chatgpt-search-message-ids') || turn?.getAttribute('data-turn-key') || turn?.getAttribute('data-testid') || user?.__imageChatGptMessageKey || '';
+      const lastUserMatches = expectedText.length > 0 && normalize(user?.innerText || user?.textContent || '').includes(expectedText);
+      // Long prompts can be truncated until the user message is expanded.
+      // Only expand a fresh message while checking a send we already made.
+      if (previousKey !== null && lastUserKey && lastUserKey !== previousKey
+          && composerFound && !composerText && expectedText && !lastUserMatches) {
+        const expand = Array.from(user.querySelectorAll('button, [role="button"]')).find(control => {
+          if (!isVisible(control) || control.closest('[hidden],[aria-hidden="true"]')
+              || control.matches(':disabled,[aria-disabled="true"],[aria-expanded="true"]')) return false;
+          return [control.textContent, control.getAttribute('aria-label')].some(label =>
+            /^(?:show more|expand message|显示更多|展开(?:全文|消息|更多)?)$/i.test(normalize(label)));
+        });
+        if (expand && !expand.__imageChatGptExpansionRequested) {
+          expand.__imageChatGptExpansionRequested = true;
+          expand.click();
+        }
+      }
       return {
         composerFound,
         composerText,
         composerMatchesExpected: expectedText.length > 0 && composerText === expectedText,
         userCount: userMessages.length,
         lastUserKey,
-        lastUserMatches: expectedText.length > 0 && normalize(user?.innerText || user?.textContent || '').includes(expectedText),
+        lastUserMatches,
       };
-    }, this.list("composer"), expected).catch(() => {
+    }, this.list("composer"), expected, Boolean(this.isolatedWorkersUseNewPages), previousUserKey).catch(() => {
       this.assertTaskActive();
       return { composerFound: false, composerText: "", composerMatchesExpected: false, userCount: 0, lastUserKey: "", lastUserMatches: false };
     });
@@ -1847,7 +2087,7 @@ class ChatGPTDriver {
     const deadline = Date.now() + timeoutSec * 1000;
     let lastState = null;
     while (Date.now() < deadline) {
-      const current = await this.capturePromptSubmissionState(prompt);
+      const current = await this.capturePromptSubmissionState(prompt, beforeState.lastUserKey);
       lastState = current;
       const newMessage = current.lastUserKey && current.lastUserKey !== beforeState.lastUserKey;
       if (newMessage && current.lastUserMatches) {
@@ -2082,8 +2322,22 @@ class ChatGPTDriver {
     let stableSince = 0;
     let nextDiagnosticAt = 0;
     let lastDiagnostic = null;
+    const watcherUrls = new Set();
+    this.resultWatcher?.markSubmission?.();
     while (Date.now() < deadline) {
       pollCount += 1;
+      // Network-level result capture: generated image URLs show up as page
+      // responses before the DOM gallery is reliable. Prefer the newest
+      // unseen capture once the page reports generation finished.
+      for (const item of (this.resultWatcher?.candidates?.() || [])) {
+        if (watcherUrls.has(item.url)) continue;
+        watcherUrls.add(item.url);
+        const finished = await this.isGenerationFinished().catch(() => false);
+        if (finished) {
+          logger.info('generate.image_via_network', { jobId: task.jobId, urlHost: new URL(item.url).hostname });
+          return item.url;
+        }
+      }
       const response = await this.collectCurrentResponse(previousAssistantMessageCount, previousUserMessageCount, task);
       if (!task.userKey && response.userKey && response.diagnostics?.reason === 'result_images_found') task.userKey = response.userKey;
       const fresh = response.images.filter((image) => !prevSrcs.has(image.src));
@@ -2166,6 +2420,20 @@ class ChatGPTDriver {
     return outPath;
   }
 
+  async captureFailureScreenshot(jobId) {
+    if (!this.isolatedWorkersUseNewPages || !this.page || this.page.isClosed()) return null;
+    try {
+      const dir = path.join(this.paths.dataRoot, "screenshots");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = path.join(dir, `${jobId}-${Date.now()}.png`);
+      await this.page.screenshot({ path: file, fullPage: false, timeout: 5000 });
+      return file;
+    } catch (error) {
+      logger.warn("generate.screenshot_failed", { jobId, error: error.message || String(error) });
+      return null;
+    }
+  }
+
   async generate({ prompt, jobId, name, inputImages = [], queueIndex = 1, queuePart = null, progress, signal }) {
     this.taskSignal = signal || null;
     this.busy = true;
@@ -2184,7 +2452,7 @@ class ChatGPTDriver {
       });
       await this.withInputLock(async () => {
         await this.recoverAutomationDraft();
-        await this.assertPrimaryComposerClear({ requireComposer: true });
+        await this.assertPrimaryComposerClear({ requireComposer: true, jobId, phase: "before_task" });
         this.automationDraft = { jobId, prompt, submissionAttempted: false, submissionConfirmed: false };
       });
       if (!requestedImages.length) {
@@ -2222,6 +2490,10 @@ class ChatGPTDriver {
       return { success: true, image_paths: [saved], input_images: uploadedImages, elapsed: (Date.now() - start) / 1000 };
     } catch (e) {
       if (signal?.aborted) return { success: false, cancelled: true, error: "已停止", image_paths: savedPaths };
+      if (this.isolatedWorkersUseNewPages && savedPaths.length) {
+        logger.warn("generate.saved_image_page_failed", { jobId, error: e.message || String(e) });
+        return { success: true, image_paths: savedPaths, retireWorker: true, elapsed: (Date.now() - start) / 1000 };
+      }
       let error = e.message || String(e);
       let pauseQueue = false;
       let blockWorker = !!e.blockWorker;
@@ -2245,6 +2517,10 @@ class ChatGPTDriver {
         recoverable = false;
       }
       pauseQueue = !recoverable && !blockWorker;
+      if (this.isolatedWorkersUseNewPages) {
+        const screenshot = await this.captureFailureScreenshot(jobId);
+        if (screenshot) logger.warn("generate.failure_screenshot", { jobId, file: path.basename(screenshot) });
+      }
       logger.error("generate.failed", { jobId, slot: this.workerSlot, error, kind: e.uploadKind || null, status: e.httpStatus || 0, pauseQueue, blockWorker, recoverable, elapsed: (Date.now() - start) / 1000 });
       return { success: false, error, pauseQueue, blockWorker, recoverable, elapsed: (Date.now() - start) / 1000 };
     } finally {

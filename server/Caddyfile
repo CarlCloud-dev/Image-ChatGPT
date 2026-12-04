@@ -1,0 +1,8 @@
+{
+    auto_https off
+}
+
+:8080 {
+    encode zstd gzip
+    reverse_proxy image-api:8765
+}

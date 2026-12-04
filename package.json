@@ -1,7 +1,7 @@
 {
-  "name": "image-chatgpt",
+  "name": "image-web",
   "version": "1.0.3",
-  "description": "Electron desktop app that drives ChatGPT web image generation through a selected local Chrome or Edge browser.",
+  "description": "image-web service: drives ChatGPT and Gemini web image generation through browser automation, with a web admin page and HTTP API.",
   "main": "electron/main.js",
   "private": true,
   "scripts": {
@@ -19,8 +19,8 @@
     "electron-builder": "^26.0.12"
   },
   "build": {
-    "appId": "local.image-chatgpt",
-    "productName": "Image-ChatGPT",
+    "appId": "local.image-web",
+    "productName": "image-web",
     "asar": true,
     "files": [
       "electron/**/*",

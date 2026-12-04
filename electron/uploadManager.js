@@ -60,7 +60,7 @@ async function stageReferenceFiles(files, metadata, signal) {
   if (signal?.aborted) throw signal.reason;
   let directory;
   try {
-    directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "image-chatgpt-ref-")));
+    directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "image-web-ref-")));
   } catch {
     throw new UploadError("local", "无法创建参考图上传临时目录，请检查临时目录权限和磁盘空间", { fatal: true });
   }
